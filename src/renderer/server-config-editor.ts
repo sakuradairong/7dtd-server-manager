@@ -138,15 +138,14 @@ export function initServerConfigEditor(
 	}
 
 	selectConfigFileBtn.addEventListener("click", async () => {
+		selectConfigFileBtn.disabled = true;
+		saveConfigBtn.disabled = true;
 		try {
 			const result = await options.api.selectServerConfigFile();
 			if (!result.success || !result.filePath) {
 				options.log(`选择文件失败: ${result.error}`, "error");
 				return;
 			}
-
-			currentConfigFilePath = result.filePath;
-			configFilePathEl.textContent = result.filePath;
 
 			const loadResult = await options.api.loadServerConfig(result.filePath);
 			if (!loadResult.success || !loadResult.config) {
@@ -155,7 +154,8 @@ export function initServerConfigEditor(
 			}
 
 			renderConfigForm(loadResult.config.properties);
-			saveConfigBtn.disabled = false;
+			currentConfigFilePath = result.filePath;
+			configFilePathEl.textContent = result.filePath;
 			options.log(
 				`已加载服务器配置: ${loadResult.config.properties.length} 项`,
 				"event",
@@ -165,6 +165,9 @@ export function initServerConfigEditor(
 				`选择配置文件失败: ${error instanceof Error ? error.message : String(error)}`,
 				"error",
 			);
+		} finally {
+			selectConfigFileBtn.disabled = false;
+			saveConfigBtn.disabled = currentConfigFilePath === null;
 		}
 	});
 

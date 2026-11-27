@@ -16,9 +16,9 @@
   },
   "scripts": {
     "build": "npm run build:renderer",
-    "build:renderer": "rm -rf dist/renderer && npm run generate:telnet-commands && tsc -p tsconfig.renderer.json && npm run copy-assets",
+    "build:renderer": "node -e \"require('node:fs').rmSync('dist/renderer', { recursive: true, force: true })\" && npm run generate:telnet-commands && tsc -p tsconfig.renderer.json && npm run copy-assets",
     "generate:telnet-commands": "node scripts/generate-telnet-commands.js",
-    "copy-assets": "cp src/renderer/index.html dist/renderer/ && cp src/renderer/styles.css dist/renderer/",
+    "copy-assets": "node -e \"for (const file of ['index.html', 'styles.css']) require('node:fs').copyFileSync('src/renderer/' + file, 'dist/renderer/' + file)\"",
 		"pretypecheck": "npm run generate:telnet-commands",
 		"typecheck": "tsc --noEmit -p tsconfig.renderer.json",
     "format": "cargo fmt --manifest-path src-tauri/Cargo.toml",
@@ -36,7 +36,7 @@
     "test": "jest",
     "test:rust": "cd src-tauri && cargo test",
     "test:all": "npm test -- --runInBand && npm run test:rust",
-    "clean": "rm -rf dist release src-tauri/target src-tauri/gen"
+    "clean": "node -e \"for (const path of ['dist', 'release', 'src-tauri/target', 'src-tauri/gen']) require('node:fs').rmSync(path, { recursive: true, force: true })\""
   },
   "keywords": [
     "7dtd",

@@ -936,13 +936,15 @@ fn load_server_config(file_path: String, app: AppHandle) -> Value {
         }
     };
 
-    match fs::read_to_string(&path) {
-        Ok(content) => {
-            let properties = get_editable_properties(parse_config_properties(&content));
+    match fs::read_to_string(&path)
+        .map_err(|error| error.to_string())
+        .and_then(|content| parse_config_properties(&content))
+    {
+        Ok(properties) => {
+            let properties = get_editable_properties(properties);
             json!({ "success": true, "config": { "filePath": file_path, "properties": properties } })
         }
-        Err(error) => {
-            let message = error.to_string();
+        Err(message) => {
             log_line(
                 &app,
                 format!("Failed to load serverconfig.xml: {}", message),
@@ -1210,105 +1212,116 @@ fn generate_id() -> String {
     format!("{:x}-{:x}", millis, std::process::id())
 }
 
-fn parse_config_properties(content: &str) -> Vec<ServerConfigProperty> {
-    let property_re = Regex::new(r#"<property\s+([^>]*)/?>"#).expect("valid property regex");
-    property_re
-        .captures_iter(content)
-        .filter_map(|capture| {
-            let attributes = capture.get(1)?.as_str();
-            let name = read_xml_attribute(attributes, "name")?;
-            let value = read_xml_attribute(attributes, "value").unwrap_or_default();
-            Some(ServerConfigProperty { name, value })
-        })
-        .collect()
+fn parse_config_properties(content: &str) -> Result<Vec<ServerConfigProperty>, String> {
+    let mut properties = Vec::new();
+    visit_config_properties(content, None, |element| {
+        if let Some(name) = read_xml_attribute(element, "name")? {
+            let value = read_xml_attribute(element, "value")?.unwrap_or_default();
+            properties.push(ServerConfigProperty { name, value });
+        }
+        Ok(())
+    })?;
+    Ok(properties)
 }
 
-fn read_xml_attribute(attributes: &str, name: &str) -> Option<String> {
-    let attr_re = Regex::new(&format!(r#"{}\s*=\s*"([^"]*)""#, regex::escape(name))).ok()?;
-    attr_re
-        .captures(attributes)
-        .and_then(|capture| capture.get(1).map(|value| value.as_str().to_string()))
+fn read_xml_attribute(element: &BytesStart<'_>, name: &str) -> Result<Option<String>, String> {
+    element
+        .try_get_attribute(name)
+        .map_err(|error| error.to_string())?
+        .map(|attribute| attribute.unescape_value().map(|value| value.into_owned()))
+        .transpose()
+        .map_err(|error| error.to_string())
 }
 
 fn save_config_updates(file_path: &str, updates: &[ServerConfigUpdate]) -> Result<(), String> {
     let content = fs::read_to_string(file_path).map_err(|error| error.to_string())?;
-    if !content.contains("ServerSettings") {
-        return Err("Invalid serverconfig.xml: missing ServerSettings root".to_string());
-    }
-
     let updates_by_name: std::collections::HashMap<String, String> = updates
         .iter()
         .map(|update| (update.name.clone(), xml_escape(&update.value)))
         .collect();
 
-    let mut reader = Reader::from_str(&content);
-    reader.config_mut().trim_text(false);
     let mut writer = Writer::new(Vec::new());
-    let mut buf = Vec::new();
+    visit_config_properties(&content, Some(&mut writer), |element| {
+        apply_config_update(element, &updates_by_name)
+    })?;
+    write_file_atomic(file_path, &writer.into_inner())
+}
+
+fn visit_config_properties(
+    content: &str,
+    mut writer: Option<&mut Writer<Vec<u8>>>,
+    mut visit: impl FnMut(&mut BytesStart<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut reader = Reader::from_str(content);
+    let mut depth = 0;
+    let mut seen_root = false;
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref element)) if element.name().as_ref() == b"property" => {
-                let mut element = element.clone();
-                apply_config_update(&mut element, &updates_by_name)?;
-                writer
-                    .write_event(Event::Start(element))
-                    .map_err(|error| error.to_string())?;
+        let mut event = reader
+            .read_event()
+            .map_err(|error| format!("Invalid serverconfig.xml: {error}"))?;
+        match &mut event {
+            Event::Start(element) | Event::Empty(element) => {
+                if depth == 0 {
+                    if seen_root || element.name().as_ref() != b"ServerSettings" {
+                        return Err(
+                            "Invalid serverconfig.xml: expected ServerSettings root".to_string()
+                        );
+                    }
+                    seen_root = true;
+                } else if depth == 1 && element.name().as_ref() == b"property" {
+                    visit(element)?;
+                }
+                if matches!(event, Event::Start(_)) {
+                    depth += 1;
+                }
             }
-            Ok(Event::Empty(ref element)) if element.name().as_ref() == b"property" => {
-                let mut element = element.clone();
-                apply_config_update(&mut element, &updates_by_name)?;
-                writer
-                    .write_event(Event::Empty(element))
-                    .map_err(|error| error.to_string())?;
+            Event::End(_) => depth -= 1,
+            Event::Eof if seen_root && depth == 0 => return Ok(()),
+            Event::Eof => {
+                return Err("Invalid serverconfig.xml: missing or incomplete root".to_string())
             }
-            Ok(Event::Eof) => break,
-            Ok(event) => {
-                writer
-                    .write_event(event)
-                    .map_err(|error| error.to_string())?;
-            }
-            Err(error) => return Err(format!("Invalid serverconfig.xml: {}", error)),
+            _ => {}
         }
-        buf.clear();
+        if let Some(writer) = writer.as_mut() {
+            writer
+                .write_event(event)
+                .map_err(|error| error.to_string())?;
+        }
     }
-
-    let output = String::from_utf8(writer.into_inner()).map_err(|error| error.to_string())?;
-    write_file_atomic(file_path, output.as_bytes())
 }
 
 fn apply_config_update(
-    element: &mut BytesStart,
+    element: &mut BytesStart<'_>,
     updates_by_name: &std::collections::HashMap<String, String>,
 ) -> Result<(), String> {
-    let name = element
-        .attributes()
-        .filter_map(|attribute| attribute.ok())
-        .find(|attribute| attribute.key.as_ref() == b"name")
-        .and_then(|attribute| String::from_utf8(attribute.value.to_vec()).ok());
-    let Some(name) = name else {
+    let Some(name) = read_xml_attribute(element, "name")? else {
         return Ok(());
     };
     let Some(value) = updates_by_name.get(&name) else {
         return Ok(());
     };
 
-    let mut attributes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut attributes = Vec::new();
     let mut has_value = false;
-    for attribute in element.attributes().filter_map(|attribute| attribute.ok()) {
+    for attribute in element.attributes() {
+        let attribute = attribute.map_err(|error| error.to_string())?;
         let key = attribute.key.as_ref().to_vec();
         let val = if key == b"value" {
             has_value = true;
-            value.as_bytes().to_vec()
+            value.clone()
         } else {
-            attribute.value.to_vec()
+            // BytesStart writes double-quoted attributes, even for single-quoted input.
+            std::str::from_utf8(&attribute.value)
+                .map_err(|error| error.to_string())?
+                .replace('"', "&quot;")
         };
         attributes.push((key, val));
     }
 
     element.clear_attributes();
     for (key, val) in attributes {
-        element.push_attribute((key.as_slice(), val.as_slice()));
+        element.push_attribute((key.as_slice(), val.as_bytes()));
     }
     if !has_value {
         element.push_attribute(("value".as_bytes(), value.as_bytes()));
@@ -1317,14 +1330,19 @@ fn apply_config_update(
 }
 
 fn write_file_atomic(file_path: &str, data: &[u8]) -> Result<(), String> {
-    let temp_path = format!("{}.tmp", file_path);
-    let backup_path = format!("{}.bak", file_path);
-
-    fs::write(&temp_path, data).map_err(|error| format!("Failed to write temp file: {}", error))?;
-    let _ = fs::copy(file_path, &backup_path);
-    fs::rename(&temp_path, file_path)
-        .map_err(|error| format!("Failed to replace config file: {}", error))?;
-    let _ = fs::remove_file(&backup_path);
+    let path = std::path::Path::new(file_path);
+    let directory = path.parent().ok_or("Missing config directory")?;
+    let permissions = fs::metadata(path)
+        .map_err(|error| error.to_string())?
+        .permissions();
+    let mut temp = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
+    temp.write_all(data)
+        .map_err(|error| format!("Failed to write temp file: {error}"))?;
+    temp.as_file()
+        .set_permissions(permissions)
+        .map_err(|error| error.to_string())?;
+    temp.persist(path)
+        .map_err(|error| format!("Failed to replace config file: {error}"))?;
     Ok(())
 }
 
@@ -1843,27 +1861,70 @@ mod tests {
     }
 
     #[test]
+    fn round_trips_config_values_without_editing_commented_or_nested_properties() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serverconfig.xml");
+        let content = r#"<ServerSettings>
+<!-- <property name="ServerName" value="Comment"/> -->
+<property name='ServerName' value='A &amp; B' note='a "quote"'/>
+<other><property name="ServerName" value="Nested"/></other>
+</ServerSettings>"#;
+        fs::write(&path, content).unwrap();
+
+        let properties = parse_config_properties(content).unwrap();
+        assert_eq!(properties.len(), 1);
+        assert_eq!(properties[0].value, "A & B");
+        let updates = properties
+            .into_iter()
+            .map(|p| ServerConfigUpdate {
+                name: p.name,
+                value: p.value,
+            })
+            .collect::<Vec<_>>();
+        save_config_updates(path.to_str().unwrap(), &updates).unwrap();
+
+        let saved = fs::read_to_string(path).unwrap();
+        assert_eq!(parse_config_properties(&saved).unwrap()[0].value, "A & B");
+        assert!(saved.contains(r#"note="a &quot;quote&quot;""#));
+        assert!(saved.contains(r#"<!-- <property name="ServerName" value="Comment"/> -->"#));
+        assert!(saved.contains(r#"<other><property name="ServerName" value="Nested"/></other>"#));
+    }
+
+    #[test]
+    fn replacing_config_preserves_existing_sibling_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serverconfig.xml");
+        let backup = dir.path().join("serverconfig.xml.bak");
+        let temp = dir.path().join("serverconfig.xml.tmp");
+        fs::write(&path, "original").unwrap();
+        fs::write(&backup, "user backup").unwrap();
+        fs::write(&temp, "pending edit").unwrap();
+
+        write_file_atomic(path.to_str().unwrap(), b"updated").unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "updated");
+        assert_eq!(fs::read_to_string(backup).unwrap(), "user backup");
+        assert_eq!(fs::read_to_string(temp).unwrap(), "pending edit");
+    }
+
+    #[test]
     fn rejects_invalid_serverconfig_xml() {
-        let path = std::env::temp_dir().join(format!(
-            "7dtd-tauri-config-invalid-test-{}.xml",
-            std::process::id()
-        ));
-        fs::write(
-            &path,
-            "<ServerSettings><property name=\"X\" value=\"Y\"/></NotServerSettings>",
-        )
-        .expect("write test config");
-
-        let result = save_config_updates(
-            path.to_str().expect("utf8 temp path"),
-            &[ServerConfigUpdate {
-                name: "X".to_string(),
-                value: "Z".to_string(),
-            }],
-        );
-
-        let _ = fs::remove_file(&path);
-        assert!(result.is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serverconfig.xml");
+        let updates = [ServerConfigUpdate {
+            name: "X".to_string(),
+            value: "Z".to_string(),
+        }];
+        for invalid in [
+            r#"<ServerSettings><property name="X" value="Y"/></NotServerSettings>"#,
+            r#"<ServerSettings><property name="X" value="Y"/>"#,
+            r#"<!-- ServerSettings --><Other><property name="X" value="Y"/></Other>"#,
+            "<ServerSettings/><ServerSettings/>",
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(parse_config_properties(invalid).is_err());
+            assert!(save_config_updates(path.to_str().unwrap(), &updates).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        }
     }
 
     #[test]

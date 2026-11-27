@@ -1255,6 +1255,7 @@ saveProfileBtn.addEventListener("click", async () => {
 		if (result.success && result.profile) {
 			await loadProfiles();
 			profileSelect.value = result.profile.id;
+			fillConnectionForm(result.profile);
 			deleteProfileBtn.disabled = false;
 			log("连接配置已保存", "event");
 		} else {
